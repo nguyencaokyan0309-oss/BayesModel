@@ -1,0 +1,415 @@
+---
+title: "Mô phỏng R_Mô hình Bayes"
+author: "Nguyễn Cao Kỳ Ân"
+date: "`r format(Sys.time(), '%d/%m/%Y')`"
+output: 
+  pdf_document:
+    toc: true               
+    toc_depth: 2            
+    latex_engine: xelatex
+    number_sections: true
+    dev: cairo_pdf
+header-includes:
+  - \usepackage{booktabs}
+  - \usepackage{longtable}
+  - \usepackage{array}
+  - \usepackage{multirow}
+  - \usepackage{wrapfig}
+  - \usepackage{float}
+  - \usepackage{colortbl}
+  - \usepackage{pdflscape}
+  - \usepackage{tabu}
+  - \usepackage{threeparttable}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+options(kableExtra.latex.load_packages = FALSE, width = 80)
+
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(dbplyr)
+  library(kableExtra)
+  library(visdat)
+  library(naniar)
+  library(tidyr)
+  library(mice)
+  library(tibble)
+  library(knitr)
+  library(readr)
+  library(readxl)
+  library(ggplot2)
+  library(corrplot)
+  library(tseries)
+  library(skedastic)
+  library(showtext)
+  library(Metrics)
+  library(FactoMineR)
+  library(factoextra)
+  library(glmnet)
+  library(DataExplorer)
+  library(lmtest)
+  library(moments)
+showtext_auto()
+})
+
+# Thiết lập tiếng Việt (nếu hệ hỗ trợ)
+Sys.setlocale("LC_ALL", "vi_VN.UTF-8")
+```
+
+```{r install-packages, include=FALSE, eval=FALSE}
+# Chỉ chạy lần đầu tiên để cài đặt packages
+tinytex::tlmgr_install(c(
+  "tabu",
+  "varwidth", 
+  "multirow",
+  "wrapfig",
+  "colortbl",
+  "pdflscape",
+  "threeparttable",
+  "makecell",
+  "xcolor",
+  "booktabs",
+  "longtable",
+  "array"
+))
+```
+
+
+
+
+```{r}
+if(!require(GIGrvg)) install.packages("GIGrvg")
+if(!require(mvtnorm)) install.packages("mvtnorm")
+library(GIGrvg)
+library(mvtnorm)
+```
+
+
+# MÔ PHỎNG DỮ LIỆU
+
+## Chuẩn bị dữ liệu và các thành phần nền tảng
+
+ Vì dữ liệu `deer.RData` trong sách không có sẵn, đoạn code này tạo ra một bộ dữ liệu giả lập mô phỏng mối quan hệ **parabol** giữa tuổi (*Age*) và cân nặng (*Mass*) của hươu, kèm theo **sai số không đồng nhất (heteroscedasticity)** – một đặc điểm mà **Hồi quy Phân vị** giải quyết tốt hơn so với **Hồi quy tuyến tính thường**.
+
+Đồng thời, chúng ta định nghĩa hàm **log-likelihood** của **Phân phối Laplace Bất đối xứng** (*Asymmetric Laplace Distribution – ALD*). Đây là thành phần cốt lõi để tính toán xác suất trong khung **Bayesian**, thay thế cho phân phối Chuẩn trong hồi quy thông thường.
+
+
+```{r}
+# --- PHẦN 0: TẠO DỮ LIỆU GIẢ LẬP (Mô phỏng dữ liệu Deer) ---
+set.seed(123)
+n_obs <- 200
+age <- runif(n_obs, 1, 8)
+# Tạo mối quan hệ bậc 2: Mass = b0 + b1*Age + b2*Age^2 + error
+error <- rnorm(n_obs, 0, 1) * (0.5 + 0.5*age) 
+mass <- 15 + 10*age - 0.8*age^2 + error
+
+# Chuẩn bị ma trận thiết kế X và biến y
+y <- mass
+X <- cbind(1, age, age^2)
+colnames(X) <- c("Intercept", "Age", "Age2")
+
+# --- PHẦN 1: HÀM TÍNH MẬT ĐỘ ALD (Box 18.1) ---
+# Hàm tính log-density của Asymmetric Laplace Distribution
+ldasymlap <- function(y, tau, mu, sig){
+  rho <- function(z, tau) { z * (tau - (z < 0)) }
+  ld <- log(tau) + log(1 - tau) - log(sig) - rho((y - mu)/sig, tau)
+  return(ld)
+}
+```
+
+
+## Thuật toán MCMC cho Quantile Regression với $\tau$ cố định (Box 18.1)
+
+Đây là thuật toán nền tảng của chương. Hàm `reg.qr.mcmc` thực hiện phương pháp **Metropolis–Hastings** để ước lượng các tham số hồi quy ($\beta$) và tham số tỷ lệ ($\sigma$) khi chúng ta quan tâm đến một phân vị $\tau$ cụ thể (ví dụ: trung vị $\tau = 0.5$ hoặc phân vị thứ 90 $\tau = 0.9$).
+
+Thay vì tối thiểu hóa tổng bình phương sai số như trong **OLS**, thuật toán này lấy mẫu từ phân phối hậu nghiệm dựa trên hàm mật độ **Asymmetric Laplace Distribution (ALD)** đã được định nghĩa ở trên. Cách tiếp cận này cho phép quan sát cách mối quan hệ giữa biến độc lập và biến phụ thuộc thay đổi tại các điểm khác nhau của phân phối dữ liệu.
+
+
+
+```{r}
+reg.qr.mcmc <- function(y, X, tau, beta.mn, beta.var, s.u, n.mcmc){
+  
+  # Setup Variables
+  n <- dim(X)[1]
+  p <- dim(X)[2]
+  n.burn <- round(0.1 * n.mcmc)
+  
+  beta.save <- matrix(0, p, n.mcmc)
+  s2.save <- rep(0, n.mcmc)
+  D.bar <- 0
+  
+
+  # Khởi tạo beta bằng OLS 
+  beta <- solve(t(X) %*% X) %*% t(X) %*% y
+  
+  # Tuning parameters
+  s.tune <- 0.5  # Điều chỉnh để tỷ lệ chấp nhận hợp lý
+  beta.tune <- 0.1
+  
+  s2 <- mean((y - X %*% beta)^2)
+  sig <- sqrt(s2)
+  
+  # MCMC Loop
+  for(k in 1:n.mcmc){
+    
+    # --- Sample sigma (s2) ---
+    s.star <- rnorm(1, sig, s.tune)
+    if(s.star < s.u & s.star > 0){
+      mh.1 <- sum(ldasymlap(y, tau, X %*% beta, s.star))
+      mh.2 <- sum(ldasymlap(y, tau, X %*% beta, sig))
+      mh <- exp(mh.1 - mh.2)
+      
+      if(mh > runif(1)){
+        sig <- s.star
+      }
+    }
+    
+    # --- Sample beta ---
+    beta.star <- rnorm(p, beta, beta.tune)
+    
+    # Tính likelihood + prior (Normal prior cho beta)
+    mh.1 <- sum(ldasymlap(y, tau, X %*% beta.star, sig)) + 
+            sum(dnorm(beta.star, beta.mn, sqrt(beta.var), log=TRUE))
+            
+    mh.2 <- sum(ldasymlap(y, tau, X %*% beta, sig)) + 
+            sum(dnorm(beta, beta.mn, sqrt(beta.var), log=TRUE))
+            
+    mh <- exp(mh.1 - mh.2)
+    
+    if(mh > runif(1)){
+      beta <- beta.star
+    }
+    
+    # --- Posterior Predictive & Saving ---
+    if(k > n.burn){
+      D.bar <- D.bar - 2 * sum(ldasymlap(y, tau, X %*% beta, sig)) / (n.mcmc - n.burn)
+    }
+    
+    beta.save[,k] <- beta
+    s2.save[k] <- sig^2
+  }
+  
+  # DIC Calculations
+  beta.mean <- apply(beta.save[, n.burn:n.mcmc], 1, mean)
+  sig.mean <- mean(sqrt(s2.save[n.burn:n.mcmc]))
+  D.hat <- -2 * sum(ldasymlap(y, tau, X %*% beta.mean, sig.mean))
+  pD <- D.bar - D.hat
+  DIC <- D.hat + 2 * pD
+  
+  return(list(beta.save = beta.save, s2.save = s2.save, 
+              DIC = DIC, n.burn = n.burn))
+}
+```
+
+
+
+## Thực hiện mô hình trên nhiều phân vị và trực quan hóa (Box 18.2 & 18.3)
+
+Trong phân tích thực tế, chúng ta hiếm khi chỉ chạy mô hình tại một phân vị duy nhất. Đoạn code này thực hiện một vòng lặp để khớp mô hình tại 5 mức phân vị khác nhau:
+\[
+\tau \in \{0.1, 0.25, 0.5, 0.75, 0.9\}.
+\]
+
+Kết quả sau đó được vẽ lên biểu đồ (tương ứng với *Figure 18.1* trong sách). Các đường cong hồi quy khác nhau cho ra kết quả: liệu mối quan hệ giữa tuổi và cân nặng có thay đổi khi xét đến những cá thể nhẹ cân nhất (10% thấp nhất) so với những cá thể nặng cân nhất (10% cao nhất) hay không.
+
+
+
+```{r}
+# Box 18.2: Fit Quantile Regression Model
+tau.vec <- c(0.1, 0.25, 0.5, 0.75, 0.9)
+n.tau <- length(tau.vec)
+out.list <- vector("list", n.tau)
+DIC.vec <- rep(0, n.tau)
+n.mcmc <- 10000 
+
+for(j in 1:n.tau){
+  out.list[[j]] <- reg.qr.mcmc(y = y, X = X, 
+                               tau = tau.vec[j], 
+                               beta.mn = rep(0, dim(X)[2]), 
+                               beta.var = 1000, 
+                               s.u = 100, 
+                               n.mcmc = n.mcmc)
+  DIC.vec[j] <- out.list[[j]]$DIC
+}
+
+# Hiển thị bảng kết quả DIC
+res_table <- data.frame(Tau = tau.vec, DIC = DIC.vec)
+print(res_table)
+```
+
+
+```{r}
+# Box 18.3: Vẽ biểu đồ (Figure 18.1 simulation)
+par(mfrow=c(1,1))
+plot(X[,2], y, xlab="Age", ylab="Body mass (kg)", main="Quantile Regression Fits", pch=1, col="gray")
+
+# Tạo dữ liệu dự đoán để vẽ đường cong
+n.pred <- 100
+age_seq <- seq(min(X[,2]), max(X[,2]), length.out = n.pred)
+X.pred <- cbind(1, age_seq, age_seq^2)
+
+colors <- c("red", "orange", "black", "blue", "green")
+
+for(j in 1:n.tau){
+  n.burn <- out.list[[j]]$n.burn
+  # Lấy trung bình hậu nghiệm của beta
+  beta.post.mean <- apply(out.list[[j]]$beta.save[, n.burn:n.mcmc], 1, mean)
+  
+  # Tính y dự đoán
+  y.q <- X.pred %*% beta.post.mean
+  lines(age_seq, y.q, col=colors[j], lwd=2)
+}
+legend("topleft", legend=paste("tau =", tau.vec), col=colors, lwd=2)
+```
+
+
+
+## Thuật toán MCMC với $\tau$ là tham số ẩn (Box 18.4)
+
+Phần này mở rộng mô hình **Bayesian Quantile Regression** bằng cách coi phân vị $\tau$ không còn là một hằng số cố định, mà là **một tham số ẩn (latent parameter)** cần được ước lượng từ dữ liệu.
+
+Cách tiếp cận này cho phép:
+
+- Mô hình tự động học được mức **bất đối xứng (skewness)** của phân phối điều kiện,
+
+- Tránh việc phải lựa chọn trước một giá trị $\tau$ cụ thể,
+
+- Linh hoạt hơn trong việc mô tả cấu trúc phân phối của biến phản hồi.
+
+Trong thuật toán MCMC, $\tau$ được lấy mẫu cùng với các tham số hồi quy khác từ phân phối hậu nghiệm. Điều này dẫn đến:
+
+- Một chuỗi Markov cho $\tau$, phản ánh sự không chắc chắn trong việc xác định phân vị,
+
+- Phân phối hậu nghiệm của $\tau$ cung cấp thông tin về vị trí trung tâm và độ lệch của phân phối dữ liệu.
+
+Cách tiếp cận với $\tau$ là tham số ẩn đặc biệt hữu ích khi:
+
+- Phân phối dữ liệu có tính bất đối xứng rõ rệt,
+
+- Không có lý do thực nghiệm rõ ràng để chọn trước một phân vị cụ thể,
+
+- Mục tiêu là mô hình hóa toàn diện hơn hình dạng của phân phối điều kiện.
+
+
+
+```{r}
+reg.qr.tau.mcmc <- function(y, X, beta.mn, beta.var, s.u, n.mcmc){
+  
+  n <- dim(X)[1]
+  p <- dim(X)[2]
+  n.burn <- round(0.1 * n.mcmc)
+  
+  beta.save <- matrix(0, p, n.mcmc)
+  s2.save <- rep(0, n.mcmc)
+  tau.save <- rep(0, n.mcmc)
+  D.bar <- 0
+  
+  # Starting Values
+  beta <- solve(t(X) %*% X) %*% t(X) %*% y
+  s.tune <- 0.5
+  beta.tune <- 0.1
+  p.tune <- 0.1 # Tuning cho tau
+  
+  tau <- 0.5
+  s2 <- mean((y - X %*% beta)^2)
+  sig <- sqrt(s2)
+  
+  # MCMC Loop
+  for(k in 1:n.mcmc){
+    
+    # 1. Sample sigma (tương tự như trên)
+    s.star <- rnorm(1, sig, s.tune)
+    if(s.star < s.u & s.star > 0){
+      mh.1 <- sum(ldasymlap(y, tau, X %*% beta, s.star))
+      mh.2 <- sum(ldasymlap(y, tau, X %*% beta, sig))
+      if(log(runif(1)) < (mh.1 - mh.2)){ sig <- s.star }
+    }
+    
+    # 2. Sample beta (tương tự như trên)
+    beta.star <- rnorm(p, beta, beta.tune)
+    mh.1 <- sum(ldasymlap(y, tau, X %*% beta.star, sig)) + 
+            sum(dnorm(beta.star, beta.mn, sqrt(beta.var), log=TRUE))
+    mh.2 <- sum(ldasymlap(y, tau, X %*% beta, sig)) + 
+            sum(dnorm(beta, beta.mn, sqrt(beta.var), log=TRUE))
+    if(log(runif(1)) < (mh.1 - mh.2)){ beta <- beta.star }
+    
+    # 3. Sample TAU (Mới)
+    tau.star <- rnorm(1, tau, p.tune)
+    if(tau.star > 0 & tau.star < 1){
+      # Prior của tau là Uniform(0,1) nên không cần cộng thêm vào MH ratio
+      mh.1 <- sum(ldasymlap(y, tau.star, X %*% beta, sig))
+      mh.2 <- sum(ldasymlap(y, tau, X %*% beta, sig))
+      if(log(runif(1)) < (mh.1 - mh.2)){ tau <- tau.star }
+    }
+    
+    # Save & Posterior Predictive
+    if(k > n.burn){
+      D.bar <- D.bar - 2 * sum(ldasymlap(y, tau, X %*% beta, sig)) / (n.mcmc - n.burn)
+    }
+    beta.save[,k] <- beta
+    s2.save[k] <- sig^2
+    tau.save[k] <- tau
+  }
+  
+  return(list(beta.save=beta.save, s2.save=s2.save, tau.save=tau.save, n.burn=n.burn))
+}
+```
+
+
+
+## Kết quả phân phối hậu nghiệm cho mô hình $\tau$ ẩn (Box 18.5)
+
+Sau khi chạy thuật toán mở rộng, đoạn code này vẽ các biểu đồ **histogram** để trực quan hóa các **phân phối hậu nghiệm (posterior distributions)** của các tham số.
+
+Điểm nhấn quan trọng nhất là biểu đồ phân phối của $\tau$ (góc dưới bên phải). Biểu đồ này cho biết xác suất của độ lệch (*skewness*). Nếu đỉnh của phân phối nằm xa giá trị $0.5$, điều đó cho thấy dữ liệu có tính bất đối xứng mạnh và việc sử dụng mô hình **Asymmetric Laplace Distribution (ALD)** là phù hợp hơn so với giả định phân phối Chuẩn thông thường.
+
+
+```{r}
+# Chạy mô hình Unknown Tau
+mcmc.unknown <- reg.qr.tau.mcmc(y=y, X=X, 
+                                beta.mn=rep(0,3), 
+                                beta.var=1000, 
+                                s.u=100, 
+                                n.mcmc=10000)
+
+# Box 18.5: Vẽ các phân phối hậu nghiệm
+keep.idx <- mcmc.unknown$n.burn:10000
+
+par(mfrow=c(2,2))
+
+# Phân phối của Age (Beta 1)
+hist(mcmc.unknown$beta.save[2, keep.idx], prob=TRUE, 
+     main="Posterior Beta[Age]", xlab=expression(beta[1]), breaks=30, col="lightblue")
+
+# Phân phối của Age^2 (Beta 2)
+hist(mcmc.unknown$beta.save[3, keep.idx], prob=TRUE, 
+     main="Posterior Beta[Age^2]", xlab=expression(beta[2]), breaks=30, col="lightblue")
+
+# Phân phối của Sigma
+hist(sqrt(mcmc.unknown$s2.save[keep.idx]), prob=TRUE, 
+     main="Posterior Sigma", xlab=expression(sigma), breaks=30, col="lightgreen")
+
+# Phân phối của Tau
+hist(mcmc.unknown$tau.save[keep.idx], prob=TRUE, 
+     main="Posterior Tau", xlab=expression(tau), xlim=c(0,1), breaks=30, col="pink")
+abline(v=0.5, col="red", lty=2, lwd=2) # Giá trị trung vị tham chiếu
+```
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
